@@ -26,3 +26,8 @@ mail-vue/dist
 .wrangler
 .venv
 git-tools.js
+
+# Relay server local artifacts
+relay-server/__pycache__/
+relay-server/.venv/
+relay-server/.env

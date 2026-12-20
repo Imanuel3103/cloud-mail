@@ -1,0 +1,17 @@
+[Unit]
+Description=Cloud Mail HTTP-to-Postfix SMTP Relay
+After=network-online.target postfix.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=imanuel
+Group=imanuel
+WorkingDirectory=/home/imanuel/cloud-mail/relay-server
+EnvironmentFile=/home/imanuel/cloud-mail/relay-server/.env
+ExecStart=/home/imanuel/cloud-mail/relay-server/.venv/bin/uvicorn app:app --host 127.0.0.1 --port 8025
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

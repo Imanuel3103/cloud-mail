@@ -54,6 +54,9 @@ new_sqlite_classes = ["MailHub"]
 #admin = ""					# Admin email, e.g. admin@example.com
 #password = ""				# Admin password; used on init if the admin user does not exist
 #jwt_secret = ""			# JWT secret; any random string
+#MAIL_SEND_PROVIDER = "webhook"		# Optional: "webhook" or "custom_relay" (auto-enabled when CUSTOM_MAIL_WEBHOOK_URL is set)
+#CUSTOM_MAIL_WEBHOOK_URL = "https://mailrelay.imanuel31.my.id/send"	# HTTPS endpoint for custom SMTP relay
+# Note: Set CUSTOM_MAIL_WEBHOOK_SECRET via `wrangler secret put CUSTOM_MAIL_WEBHOOK_SECRET`
 
 [build]
 command = "pnpm --prefix ../mail-vue install && pnpm --prefix ../mail-vue run build"

@@ -411,8 +411,13 @@ const emailService = {
 			text, //邮件纯文本
 			content, //邮件内容
 			subject, //邮件标题
+			replyTo, //可选回复地址
 			attachments = [] //附件
 		} = params;
+
+		if (replyTo != null && String(replyTo).trim() !== '' && !verifyUtils.isEmail(String(replyTo).trim())) {
+			throw new BizError(t('notEmail'));
+		}
 
 		ccEmail = this.normalizeAddressList(ccEmail);
 		bccEmail = this.normalizeAddressList(bccEmail);
@@ -497,12 +502,16 @@ const emailService = {
 
 		}
 
+		const sendProvider = String(c.env.MAIL_SEND_PROVIDER || '').trim().toLowerCase();
+		const customWebhookUrl = String(c.env.CUSTOM_MAIL_WEBHOOK_URL || '').trim();
+		const customWebhookSecret = String(c.env.CUSTOM_MAIL_WEBHOOK_SECRET || '').trim();
+		const useCustomWebhook = !!customWebhookUrl && (!sendProvider || sendProvider === 'webhook' || sendProvider === 'custom_relay');
 		const domain = emailUtils.getDomain(accountRow.email);
 		const resendToken = resendTokens[domain];
 		const useCloudflareEmail = !!c.env.email;
 
 		//如果接收方存在站外邮箱，又没有发信服务
-		if (!useCloudflareEmail && !resendToken && !allInternal) {
+		if (!useCustomWebhook && !useCloudflareEmail && !resendToken && !allInternal) {
 			throw new BizError(t('noSendProvider'));
 		}
 
@@ -537,6 +546,7 @@ const emailService = {
 			html,
 			attachments: [...imageDataList, ...attachments],
 			sendType,
+			replyTo: replyTo ? String(replyTo).trim() : accountRow.email,
 			messageId: emailRow.messageId
 		};
 
@@ -556,21 +566,23 @@ const emailService = {
 
 		// sendParams 用于渠道请求，saveParams 保留保存记录所需的账号、权限和附件数据。
 		const context = {
-			separate, allInternal, useCloudflareEmail, resendToken, sendParams,
+			separate, allInternal, useCustomWebhook, customWebhookUrl, customWebhookSecret, useCloudflareEmail, resendToken, sendParams,
 			saveParams: {
 				accountId, userId, name, subject, text, html,
 				sendEmail: accountRow.email,
 				ccEmail, bccEmail,
 				messageId: emailRow.messageId,
-				sendType, useCloudflareEmail, roleRow, r2Domain,
+				sendType, useCustomWebhook, useCloudflareEmail, roleRow, r2Domain,
 				imageDataList, attachments
 			}
 		};
 
-		// 全部站内收件人走本地投递；存在站外收件人时优先 CF，其次 Resend。
+		// 全部站内收件人走本地投递；存在站外收件人时优先自定义 Webhook，其次 CF，最后 Resend。
 		let deliveries;
 		if (allInternal) {
 			deliveries = this.sendInternal(c, context);
+		} else if (useCustomWebhook) {
+			deliveries = this.sendCustomWebhook(c, context);
 		} else if (useCloudflareEmail) {
 			deliveries = this.sendCloudflare(c, context);
 		} else {
@@ -680,33 +692,73 @@ const emailService = {
 		yield { emails };
 	},
 
+	// 自定义 Webhook/SMTP Relay 发送：支持普通发送与分开发送，失败时记录 FAILED 状态到数据库。
+	async *sendCustomWebhook(c, { separate, customWebhookUrl, customWebhookSecret, sendParams, saveParams }) {
+		const recipientGroups = separate
+			? sendParams.receiveEmail.map(address => [address])
+			: [sendParams.receiveEmail];
+		for (const receiveEmail of recipientGroups) {
+			let result;
+			try {
+				result = await this.sendByCustomWebhook(customWebhookUrl, customWebhookSecret, {
+					...sendParams,
+					receiveEmail
+				});
+			} catch (error) {
+				await this.saveSentEmail(c, {
+					...saveParams,
+					receiveEmail,
+					providerId: null,
+					status: emailConst.status.FAILED,
+					errorMessage: error.message
+				});
+				if (!separate) throw error;
+				yield { error: { message: error.message } };
+				return;
+			}
+			const emailResult = await this.saveSentEmail(c, {
+				...saveParams,
+				receiveEmail,
+				providerId: result.data?.id || null,
+				status: emailConst.status.SENT
+			});
+			yield { emails: [emailResult] };
+		}
+	},
+
 	// 三个渠道共用的发件记录保存：恢复正文图片 URL、保存附件并更新发送计数。
 	async saveSentEmail(c, params) {
 		const {
 			accountId, userId, name, subject, text, html, sendEmail, receiveEmail,
 			ccEmail = [], bccEmail = [],
 			providerId, messageId, sendType, useCloudflareEmail,
+			status, errorMessage,
 			roleRow, r2Domain, attachments
 		} = params;
 		const imageDataList = params.imageDataList.map(item => ({
 			...item, contentId: `<${item.contentId.replace(/^<|>$/g, '')}>`
 		}));
+		const isFailed = status === emailConst.status.FAILED;
+		const resolvedStatus = status ?? (useCloudflareEmail ? emailConst.status.DELIVERED : emailConst.status.SENT);
 		const emailData = {
 			sendEmail, name, subject, text, accountId, userId,
 			content: this.imgReplace(html, imageDataList, r2Domain),
-			status: useCloudflareEmail ? emailConst.status.DELIVERED : emailConst.status.SENT,
+			status: resolvedStatus,
 			type: emailConst.type.SEND,
 			resendEmailId: providerId,
 			recipient: JSON.stringify(receiveEmail.map(address => ({ address, name: '' }))),
 			cc: JSON.stringify(ccEmail.map(address => ({ address, name: '' }))),
 			bcc: JSON.stringify(bccEmail.map(address => ({ address, name: '' })))
 		};
+		if (errorMessage) {
+			emailData.message = errorMessage;
+		}
 		if (sendType === 'reply') {
 			emailData.inReplyTo = messageId;
 			emailData.relation = messageId;
 		}
 		const deliveredCount = receiveEmail.length + ccEmail.length + bccEmail.length;
-		if (roleRow.sendCount && roleRow.sendType !== 'internal') {
+		if (!isFailed && roleRow.sendCount && roleRow.sendType !== 'internal') {
 			await userService.incrUserSendCount(c, deliveredCount, userId);
 		}
 
@@ -723,15 +775,17 @@ const emailService = {
 		const attList = await attService.selectByEmailIds(c, [emailResult.emailId]);
 		emailResult.attList = attList;
 
-		const dateStr = dayjs().format('YYYY-MM-DD');
-		let daySendTotal = await c.env.kv.get(kvConst.SEND_DAY_COUNT + dateStr);
+		if (!isFailed) {
+			const dateStr = dayjs().format('YYYY-MM-DD');
+			let daySendTotal = await c.env.kv.get(kvConst.SEND_DAY_COUNT + dateStr);
 
-		//记录每天发件次数统计
-		if (!daySendTotal) {
-			await c.env.kv.put(kvConst.SEND_DAY_COUNT + dateStr, JSON.stringify(deliveredCount), { expirationTtl: 60 * 60 * 24 });
-		} else  {
-			daySendTotal = Number(daySendTotal) + deliveredCount
-			await c.env.kv.put(kvConst.SEND_DAY_COUNT + dateStr, JSON.stringify(daySendTotal), { expirationTtl: 60 * 60 * 24 });
+			//记录每天发件次数统计
+			if (!daySendTotal) {
+				await c.env.kv.put(kvConst.SEND_DAY_COUNT + dateStr, JSON.stringify(deliveredCount), { expirationTtl: 60 * 60 * 24 });
+			} else  {
+				daySendTotal = Number(daySendTotal) + deliveredCount
+				await c.env.kv.put(kvConst.SEND_DAY_COUNT + dateStr, JSON.stringify(daySendTotal), { expirationTtl: 60 * 60 * 24 });
+			}
 		}
 
 		return emailResult;
@@ -832,6 +886,97 @@ const emailService = {
 		}
 
 		return await resend.emails.send(sendForm);
+	},
+
+	async sendByCustomWebhook(webhookUrl, webhookSecret, params) {
+		const attachments = await this.toWebhookAttachments(params.attachments);
+		const payload = {
+			from: params.name ? `${params.name} <${params.accountEmail}>` : params.accountEmail,
+			to: [...params.receiveEmail],
+			subject: params.subject || '',
+			text: params.text || '',
+			html: params.html || '',
+			cc: [...(params.ccEmail || [])],
+			bcc: [...(params.bccEmail || [])],
+			replyTo: params.replyTo || params.accountEmail,
+			attachments
+		};
+
+		if (params.sendType === 'reply' && params.messageId) {
+			payload.headers = {
+				'In-Reply-To': params.messageId,
+				'References': params.messageId
+			};
+		}
+
+		const headers = {
+			'Content-Type': 'application/json'
+		};
+
+		if (webhookSecret) {
+			headers['Authorization'] = `Bearer ${webhookSecret}`;
+			headers['X-Relay-Secret'] = webhookSecret;
+		}
+
+		let res;
+		try {
+			res = await fetch(webhookUrl, {
+				method: 'POST',
+				headers,
+				body: JSON.stringify(payload),
+				signal: AbortSignal.timeout(25000)
+			});
+		} catch (error) {
+			throw new BizError(`Custom mail webhook request failed: ${error.message}`, 502);
+		}
+
+		const rawText = await res.text();
+		let parsed = null;
+		if (rawText) {
+			try {
+				parsed = JSON.parse(rawText);
+			} catch (_) {
+				parsed = null;
+			}
+		}
+
+		if (!res.ok) {
+			const detail = parsed?.detail || parsed?.error || parsed?.message || rawText || res.statusText || 'Unknown error';
+			const statusCode = res.status >= 400 && res.status < 600 ? res.status : 502;
+			throw new BizError(`Custom mail webhook error (HTTP ${res.status}): ${detail}`, statusCode);
+		}
+
+		return {
+			data: {
+				id: parsed?.messageId || parsed?.id || null
+			}
+		};
+	},
+
+	async toWebhookAttachments(attachments = []) {
+		const result = [];
+
+		for (const attachment of attachments) {
+			const content = await this.toAttachmentBase64(attachment);
+			if (!content) {
+				continue;
+			}
+
+			const item = {
+				filename: attachment.filename || 'attachment',
+				content,
+				contentType: attachment.contentType || attachment.mimeType || attachment.type || 'application/octet-stream',
+				disposition: attachment.contentId ? 'inline' : 'attachment'
+			};
+
+			if (attachment.contentId) {
+				item.contentId = attachment.contentId.replace(/^<|>$/g, '');
+			}
+
+			result.push(item);
+		}
+
+		return result;
 	},
 
 	async toCloudflareAttachments(attachments) {

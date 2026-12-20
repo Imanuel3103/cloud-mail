@@ -28,6 +28,8 @@ jobs:
       AI_MODEL: ${{ secrets.AI_MODEL || vars.AI_MODEL || '@cf/meta/llama-3.1-8b-instruct-fast' }}
       EMAIL: ${{ secrets.EMAIL || vars.EMAIL }}
       ANALYSIS_CACHE: ${{ secrets.ANALYSIS_CACHE || vars.ANALYSIS_CACHE || false }}
+      CUSTOM_MAIL_WEBHOOK_URL: ${{ secrets.CUSTOM_MAIL_WEBHOOK_URL || vars.CUSTOM_MAIL_WEBHOOK_URL }}
+      MAIL_SEND_PROVIDER: ${{ secrets.MAIL_SEND_PROVIDER || vars.MAIL_SEND_PROVIDER }}
 
 
     outputs:
@@ -98,6 +100,14 @@ jobs:
           if [ -z "$PROJECT_LINK" ]; then
             sed -i '/^project_link = /d' "$CONFIG_FILE"
           fi
+
+          if [ -z "$CUSTOM_MAIL_WEBHOOK_URL" ]; then
+            sed -i '/^CUSTOM_MAIL_WEBHOOK_URL = /d' "$CONFIG_FILE"
+          fi
+
+          if [ -z "$MAIL_SEND_PROVIDER" ]; then
+            sed -i '/^MAIL_SEND_PROVIDER = /d' "$CONFIG_FILE"
+          fi
           
           if [ -n "$EMAIL" ]; then
             cat >> "$CONFIG_FILE" <<'EOF'
@@ -114,6 +124,8 @@ jobs:
           sed -i "s|\${JWT_SECRET}|${JWT_SECRET}|g" "$CONFIG_FILE"
           sed -i "s|\${R2_BUCKET_NAME}|${R2_BUCKET_NAME}|g" "$CONFIG_FILE"
           sed -i "s|\${PROJECT_LINK}|${PROJECT_LINK}|g" "$CONFIG_FILE"
+          sed -i "s|\${CUSTOM_MAIL_WEBHOOK_URL}|${CUSTOM_MAIL_WEBHOOK_URL}|g" "$CONFIG_FILE"
+          sed -i "s|\${MAIL_SEND_PROVIDER}|${MAIL_SEND_PROVIDER}|g" "$CONFIG_FILE"
           sed -i "s|\${ANALYSIS_CACHE}|${ANALYSIS_CACHE}|g" "$CONFIG_FILE"
           sed -i "s|\${AI_MODEL}|${AI_MODEL}|g" "$CONFIG_FILE"
           sed -i "s|\${LINUXDO_CLIENT_ID}|${LINUXDO_CLIENT_ID}|g" "$CONFIG_FILE"

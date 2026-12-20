@@ -96,6 +96,9 @@ const settingService = {
 		settingRow.tgBotToken = settingRow.tgBotToken ? `${settingRow.tgBotToken.slice(0, 20)}******` : null;
 		settingRow.hasR2 = !!c.env.r2
 		settingRow.hasCfEmail = !!c.env.email
+		const sendProvider = String(c.env.MAIL_SEND_PROVIDER || '').trim().toLowerCase();
+		const hasCustomWebhookUrl = !!String(c.env.CUSTOM_MAIL_WEBHOOK_URL || '').trim();
+		settingRow.hasCustomWebhook = hasCustomWebhookUrl && (!sendProvider || sendProvider === 'webhook' || sendProvider === 'custom_relay');
 
 		let regVerifyOpen = false
 		let addVerifyOpen = false
