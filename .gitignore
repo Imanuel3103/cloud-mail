@@ -31,3 +31,4 @@ git-tools.js
 relay-server/__pycache__/
 relay-server/.venv/
 relay-server/.env
+relay-server/data/

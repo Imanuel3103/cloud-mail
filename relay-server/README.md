@@ -39,3 +39,21 @@ Di dashboard Cloudflare Zero Trust (atau config `cloudflared`), arahkan hostname
 ```bash
 curl -s http://127.0.0.1:8025/health
 ```
+
+## 6. Pengaturan Limit Email (Brevo Free Tier)
+
+`relay-server` menyimpan penghitung penerima (`To + Cc + Bcc`) secara persisten di SQLite (`RATE_LIMIT_DB_PATH`) per hari UTC:
+- `DAILY_EMAIL_LIMIT=280` (buffer aman di bawah batas gratis Brevo 300 email/hari; `0` = tanpa batas)
+- `HOURLY_EMAIL_LIMIT=0` (`0` = tanpa batas)
+
+Jika batas tercapai, `POST /send` akan mengembalikan `HTTP 429` dan Cloud Mail akan mencatat status gagal dengan pesan limit yang jelas. Cek sisa kuota kapan saja via:
+```bash
+curl -s -H "Authorization: Bearer <CUSTOM_MAIL_WEBHOOK_SECRET>" http://127.0.0.1:8025/limits
+```
+
+## 7. Hubungkan Postfix ke Brevo (`smtp-relay.brevo.com:587`)
+
+```bash
+chmod +x setup-brevo-postfix.sh
+./setup-brevo-postfix.sh
+```

@@ -4,8 +4,12 @@ import hmac
 import logging
 import os
 import smtplib
+import sqlite3
+import threading
+from datetime import datetime, timezone
 from email.message import EmailMessage
 from email.utils import formataddr, formatdate, make_msgid, parseaddr
+from pathlib import Path
 from typing import Dict, List, Optional
 
 from fastapi import FastAPI, Header, HTTPException
@@ -31,6 +35,104 @@ ALLOWED_FROM_DOMAINS = {
     if d.strip()
 }
 MAX_ATTACHMENT_BYTES = int(os.getenv("MAX_ATTACHMENT_BYTES", str(25 * 1024 * 1024)))
+DAILY_EMAIL_LIMIT = int(os.getenv("DAILY_EMAIL_LIMIT", "280"))
+HOURLY_EMAIL_LIMIT = int(os.getenv("HOURLY_EMAIL_LIMIT", "0"))
+RATE_LIMIT_DB_PATH = os.getenv(
+    "RATE_LIMIT_DB_PATH",
+    str(Path(__file__).resolve().parent / "data" / "rate_limit.db"),
+)
+
+
+class RateLimiter:
+    """Persistent SQLite daily/hourly recipient counter (UTC buckets)."""
+
+    def __init__(self, db_path: str, daily_limit: int, hourly_limit: int) -> None:
+        self.db_path = Path(db_path)
+        self.daily_limit = max(0, daily_limit)
+        self.hourly_limit = max(0, hourly_limit)
+        self._lock = threading.Lock()
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS usage_counters (bucket_key TEXT PRIMARY KEY, count INTEGER NOT NULL)"
+            )
+            conn.commit()
+
+    @staticmethod
+    def _buckets() -> tuple[str, str, str]:
+        now = datetime.now(timezone.utc)
+        date_str = now.strftime("%Y-%m-%d")
+        hour_str = now.strftime("%Y-%m-%dT%H")
+        return date_str, f"day:{date_str}", f"hour:{hour_str}"
+
+    @staticmethod
+    def _get_count(conn: sqlite3.Connection, key: str) -> int:
+        row = conn.execute("SELECT count FROM usage_counters WHERE bucket_key = ?", (key,)).fetchone()
+        return int(row[0]) if row else 0
+
+    @staticmethod
+    def _add_count(conn: sqlite3.Connection, key: str, delta: int) -> int:
+        conn.execute(
+            """
+            INSERT INTO usage_counters (bucket_key, count) VALUES (?, MAX(0, ?))
+            ON CONFLICT(bucket_key) DO UPDATE SET count = MAX(0, usage_counters.count + ?)
+            """,
+            (key, delta, delta),
+        )
+        return RateLimiter._get_count(conn, key)
+
+    def get_stats(self) -> dict:
+        date_str, day_key, hour_key = self._buckets()
+        with self._lock, sqlite3.connect(self.db_path) as conn:
+            daily_sent = self._get_count(conn, day_key)
+            hourly_sent = self._get_count(conn, hour_key)
+        return {
+            "date_utc": date_str,
+            "daily_limit": self.daily_limit,
+            "daily_sent": daily_sent,
+            "daily_remaining": max(0, self.daily_limit - daily_sent) if self.daily_limit > 0 else None,
+            "hourly_limit": self.hourly_limit,
+            "hourly_sent": hourly_sent,
+            "hourly_remaining": max(0, self.hourly_limit - hourly_sent) if self.hourly_limit > 0 else None,
+        }
+
+    def reserve(self, recipient_count: int) -> dict:
+        date_str, day_key, hour_key = self._buckets()
+        with self._lock, sqlite3.connect(self.db_path) as conn:
+            daily_sent = self._get_count(conn, day_key)
+            hourly_sent = self._get_count(conn, hour_key)
+
+            if self.daily_limit > 0 and daily_sent + recipient_count > self.daily_limit:
+                raise HTTPException(
+                    status_code=429,
+                    detail=(
+                        f"Daily email limit reached ({daily_sent}/{self.daily_limit} used today UTC {date_str}, "
+                        f"requested {recipient_count})"
+                    ),
+                )
+            if self.hourly_limit > 0 and hourly_sent + recipient_count > self.hourly_limit:
+                raise HTTPException(
+                    status_code=429,
+                    detail=(
+                        f"Hourly email limit reached ({hourly_sent}/{self.hourly_limit} used this hour, "
+                        f"requested {recipient_count})"
+                    ),
+                )
+
+            self._add_count(conn, day_key, recipient_count)
+            self._add_count(conn, hour_key, recipient_count)
+            conn.commit()
+        return self.get_stats()
+
+    def release(self, recipient_count: int) -> None:
+        _, day_key, hour_key = self._buckets()
+        with self._lock, sqlite3.connect(self.db_path) as conn:
+            self._add_count(conn, day_key, -recipient_count)
+            self._add_count(conn, hour_key, -recipient_count)
+            conn.commit()
+
+
+rate_limiter = RateLimiter(RATE_LIMIT_DB_PATH, DAILY_EMAIL_LIMIT, HOURLY_EMAIL_LIMIT)
 
 app = FastAPI(title="Cloud Mail SMTP Relay", version="1.0.0")
 
@@ -94,7 +196,16 @@ def _extract_addresses(addresses: List[str], field_name: str) -> List[str]:
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "smtp": f"{SMTP_HOST}:{SMTP_PORT}"}
+    return {"status": "ok", "smtp": f"{SMTP_HOST}:{SMTP_PORT}", "limits": rate_limiter.get_stats()}
+
+
+@app.get("/limits")
+def limits(
+    authorization: Optional[str] = Header(default=None),
+    x_relay_secret: Optional[str] = Header(default=None),
+):
+    _verify_auth(authorization, x_relay_secret)
+    return rate_limiter.get_stats()
 
 
 @app.post("/send")
@@ -194,6 +305,8 @@ def send_email(
                 filename=att.filename,
             )
 
+    rate_limiter.reserve(len(all_recipients))
+
     try:
         with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=SMTP_TIMEOUT) as smtp:
             if SMTP_USE_STARTTLS:
@@ -202,8 +315,14 @@ def send_email(
                 smtp.login(SMTP_USERNAME, SMTP_PASSWORD)
             smtp.send_message(msg, from_addr=sender_addr, to_addrs=all_recipients)
     except (smtplib.SMTPException, OSError) as exc:
+        rate_limiter.release(len(all_recipients))
         logger.exception("SMTP relay failed for sender=%s", sender_addr)
         raise HTTPException(status_code=502, detail=f"SMTP relay failed: {exc}") from exc
 
     logger.info("Relayed email %s from=%s to_count=%d", message_id, sender_addr, len(all_recipients))
-    return {"ok": True, "messageId": message_id, "recipients": len(all_recipients)}
+    return {
+        "ok": True,
+        "messageId": message_id,
+        "recipients": len(all_recipients),
+        "limits": rate_limiter.get_stats(),
+    }
